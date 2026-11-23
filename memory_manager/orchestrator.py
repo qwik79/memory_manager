@@ -31,6 +31,12 @@ class TieredMemoryManager:
     compaction; distilled conversation state goes to ``session.rolling_summary``.
     Passing ``project_name``/``pinned_summary`` for an existing session updates
     them; omitting them keeps the stored values.
+
+    Set ``sync_session=True`` when other writers (processes, a background
+    compactor) may change this session's state: compaction then re-reads the
+    stored session inside its transaction before merging, instead of saving
+    this instance's possibly stale copy. Direct, unsaved edits to
+    ``self.session`` are discarded in that mode, so use the setter methods.
     """
 
     def __init__(
@@ -49,16 +55,23 @@ class TieredMemoryManager:
         auto_index: bool = True,
         max_rolling_chars: int = 6000,
         max_context_tokens: int = 32_000,
+        sync_session: bool = False,
     ):
         self.db = database or MemoryDatabase(db_path)
         self.sessions = SessionStore(self.db)
         sid = safe_id(session_id)
-        self.session = self.sessions.load(sid) or MemorySession(session_id=sid)
-        if project_name:
+        loaded = self.sessions.load(sid)
+        self.session = loaded or MemorySession(session_id=sid)
+        changed = loaded is None
+        if project_name and project_name != self.session.project_name:
             self.session.project_name = project_name
-        if pinned_summary:
+            changed = True
+        if pinned_summary and pinned_summary != self.session.pinned_summary:
             self.session.pinned_summary = pinned_summary
-        self.sessions.save(self.session)
+            changed = True
+        if changed:
+            self.sessions.save(self.session)
+        self.sync_session = sync_session
 
         self.active_context = ActiveContext(self.session, max_tokens=max_context_tokens)
         self.hot_buffer = HotBufferManager(sid, self.db)
@@ -172,6 +185,8 @@ class TieredMemoryManager:
             if self.hot_buffer.live_ids(all_ids) != set(all_ids):
                 # Another manager compacted some of these concurrently; let it win.
                 return None, 0
+            if self.sync_session:
+                self.reload_session()
             if summary and summary["summary"]:
                 section_id = self.warm_store.store_section(
                     self.session_id,

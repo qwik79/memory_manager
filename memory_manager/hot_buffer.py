@@ -115,6 +115,22 @@ class HotBufferManager:
         ).fetchone()
         return _row_to_entry(row) if row else None
 
+    def entries_by_refs(self, refs: list[str]) -> dict[str, str]:
+        """Map each known ``context_ref`` (live or compacted) to its entry ID."""
+        found: dict[str, str] = {}
+        refs = [r for r in dict.fromkeys(refs) if r]
+        for start in range(0, len(refs), 500):
+            batch = refs[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.db.conn.execute(
+                f"""SELECT context_ref, entry_id FROM entries
+                    WHERE session_id = ? AND context_ref IN ({placeholders}) ORDER BY seq""",
+                [self.session_id, *batch],
+            )
+            for row in rows:
+                found.setdefault(row["context_ref"], row["entry_id"])
+        return found
+
     def compaction_candidates(self, keep_recent: int, limit: int) -> list[dict[str, Any]]:
         """Oldest live entries eligible for compaction.
 

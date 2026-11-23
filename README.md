@@ -126,11 +126,73 @@ python examples/basic_flow.py   # no LLM server needed
 and `execute_tool()`, which validates arguments and returns error dicts instead
 of raising.
 
+## Memory proxy server
+
+`memory-manager-server` is an OpenAI-compatible proxy that adds memory to any
+local model server: Ollama, LM Studio, llama.cpp, vLLM, or anything else with
+`/v1/chat/completions`. Point your chat client (Open WebUI, Continue, scripts,
+the `openai` SDK) at the proxy instead of the model server.
+
+```bash
+pip install -e ".[server]"
+memory-manager-server --upstream-url http://127.0.0.1:11434/v1 --context-tokens 8192
+# clients now use http://127.0.0.1:8484/v1
+```
+
+For each chat request the proxy:
+
+1. records user/assistant messages it hasn't seen. Clients resend the whole
+   history each time, so messages are fingerprinted and stored once;
+2. keeps as much recent client history as fits the budget
+   (`context-tokens - reply-reserve-tokens`), cutting only at user turns so tool
+   calls stay intact. The rest is dropped;
+3. merges a memory block (goal, rolling summary, relevant long-term memories,
+   and any not-yet-compacted turns that were dropped) into the system message.
+   The memory block takes up to `--memory-share` of the budget (default 35%);
+4. forwards the request upstream (streaming supported) and records the reply;
+5. compacts in a background worker, so a slow summarizer never delays replies.
+
+Short chats are passed through almost unchanged. Long chats keep working past
+the model's context window, because older turns are replaced by memory.
+
+| Request detail | Effect |
+| --- | --- |
+| `X-Memory-Session: <id>` header | Selects the memory session. Otherwise the body's `user` field is used, then `--default-session`. |
+| `X-Memory-Mode: off` header | Pure passthrough; nothing recorded or injected. |
+| Response `X-Memory-Tokens`, `X-Memory-Dropped-Messages` | How much memory was injected and how many client messages were trimmed. |
+
+Other `/v1/*` routes (`/v1/models`, `/v1/embeddings`, …) pass straight through.
+Admin endpoints:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /memory/sessions` | List sessions. |
+| `GET /memory/sessions/{id}` | Session state, stats, last background compaction. |
+| `PATCH /memory/sessions/{id}` | Set `project_name`, `pinned_summary`, `current_task`, `memory_notes`; `add_decisions`, `add_open_questions`, `resolve_open_questions`. |
+| `GET /memory/sessions/{id}/search?q=` | Search long-term memory. |
+| `GET /memory/sessions/{id}/context?q=` | Preview the memory block for a query. |
+| `POST /memory/sessions/{id}/compact[?force=true]` | Run the trigger now, or force-compact everything not pinned. |
+| `POST /memory/sessions/{id}/rebuild-index` | Rebuild the cold index from warm sections. |
+| `GET /health` | Liveness (unauthenticated). |
+
+Every option is also an environment variable `MEMORY_<OPTION>`, e.g.
+`MEMORY_UPSTREAM_URL`, `MEMORY_CONTEXT_TOKENS`, `MEMORY_SUMMARIZER=ollama`.
+The proxy binds to `127.0.0.1` by default. If you expose it, set `--api-key`;
+clients must then send it as a Bearer token, and it is never forwarded upstream
+(use `--upstream-api-key` for the model server's key). Without `--api-key`, a
+client's `Authorization` header is passed through to the upstream.
+
+Set `--context-tokens` to what your model actually runs with (for Ollama, the
+model's `num_ctx`). Budgets use a rough 4-characters-per-token estimate.
+
 ## Development
 
 ```bash
+pip install -e ".[dev]"
 python -m pytest
 ```
+
+Server tests are skipped when FastAPI/httpx aren't installed.
 
 ### Upgrading from 0.1
 

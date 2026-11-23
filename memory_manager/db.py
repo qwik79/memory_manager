@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS entries (
     section_id      TEXT
 );
 CREATE INDEX IF NOT EXISTS entries_by_session ON entries (session_id, compacted_at, seq);
+CREATE INDEX IF NOT EXISTS entries_by_ref ON entries (session_id, context_ref);
 
 CREATE TABLE IF NOT EXISTS warm_sections (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,

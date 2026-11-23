@@ -44,6 +44,12 @@ class SessionStore:
                 session.completed_subtasks.append(item["text"])
         return session
 
+    def list_sessions(self) -> list[dict[str, object]]:
+        rows = self.db.conn.execute(
+            "SELECT session_id, project_name, updated_at FROM sessions ORDER BY updated_at DESC"
+        )
+        return [dict(row) for row in rows]
+
     def save(self, session: MemorySession) -> None:
         """Persist the full session state atomically (last writer wins)."""
         now = time.time()
