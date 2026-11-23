@@ -41,8 +41,10 @@ def main() -> None:
         project_name="LM Studio memory demo",
         pinned_summary="Use local tiered memory to augment an OpenAI-compatible chat request.",
     )
-    manager.add_user_message(args.message)
-    system_prompt = manager.build_context_for_llm(query=args.message)
+    user_entry_id = manager.add_user_message(args.message)
+    system_prompt = manager.build_context_for_llm(
+        query=args.message, exclude_entry_ids=[user_entry_id]
+    )
     payload = {
         "model": args.model,
         "messages": [
@@ -53,9 +55,9 @@ def main() -> None:
 
     result = post_json(f"{args.host.rstrip('/')}/chat/completions", payload)
     answer = result["choices"][0]["message"]["content"]
+    # Evaluates the offload trigger and compacts old turns into warm/cold memory
+    # automatically; the last few turns stay verbatim in the hot buffer.
     manager.add_assistant_message(answer)
-    manager.compact_hot_to_warm()
-    manager.index_warm_to_cold()
 
     print(answer)
 

@@ -42,11 +42,11 @@ def main() -> None:
         project_name="Ollama memory demo",
         pinned_summary="Use local tiered memory to augment an Ollama chat request.",
     )
-    manager.add_user_message(args.message)
+    user_entry_id = manager.add_user_message(args.message)
 
     integration = OllamaIntegration(manager, primary_model=args.model)
     system_prompt, tools = integration.get_context_for_llm_call(
-        {"role": "user", "content": args.message}
+        {"role": "user", "content": args.message}, exclude_entry_ids=[user_entry_id]
     )
     payload = {
         "model": args.model,
@@ -60,9 +60,9 @@ def main() -> None:
 
     result = post_json(f"{args.host.rstrip('/')}/api/chat", payload)
     answer = result.get("message", {}).get("content", "")
+    # Evaluates the offload trigger and compacts old turns into warm/cold memory
+    # automatically; the last few turns stay verbatim in the hot buffer.
     manager.add_assistant_message(answer)
-    manager.compact_hot_to_warm()
-    manager.index_warm_to_cold()
 
     print(answer)
 

@@ -65,7 +65,11 @@ class OffloadTrigger:
 
         if pinned_embedding is not None and embed_fn is not None and messages:
             recent = "\n".join(str(message.get("content", "")) for message in messages[-5:])
-            drift = 1.0 - _cosine_similarity(embed_fn(recent), pinned_embedding)
+            try:
+                drift = 1.0 - _cosine_similarity(embed_fn(recent), pinned_embedding)
+            except Exception as exc:  # an embedding outage must not break the chat turn
+                drift = 0.0
+                reasons.append(f"semantic drift unavailable ({type(exc).__name__})")
             if drift >= self.config.drift_threshold:
                 score += 0.4 * min(drift / 0.6, 1.0)
                 reasons.append(f"semantic drift {drift:.2f}")

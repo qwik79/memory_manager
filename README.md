@@ -1,44 +1,34 @@
 # Tiered Memory Manager
 
-A local-first, dependency-light refactor of the tiered LLM memory-manager ideas from the project notes. The implementation keeps the useful concepts from the exploratory drafts while separating responsibilities into testable modules.
+A local-first, dependency-free memory layer that extends an LLM's context window
+with hot, warm, and cold memory tiers. Standard library only (Python ≥ 3.10).
 
 ## Architecture
 
 | Tier | Module | Purpose |
 | --- | --- | --- |
-| Tier 0 | `active_context.py` | Render pinned project state and assemble prompt-ready context. |
-| Tier 1 | `hot_buffer.py` | Store recent raw conversation entries in an atomic JSON hot buffer. |
-| Tier 2 | `warm_store.py` | Persist canonical summarized sections on disk with provenance. |
-| Tier 3 | `cold_store.py` | Maintain a rebuildable long-term retrieval index over warm sections. |
+| Tier 0 | `active_context.py` | Assemble the prompt: pinned goals, rolling summary, relevant memories, recent turns. |
+| Tier 1 | `hot_buffer.py` | Recent raw conversation entries, kept verbatim. |
+| Tier 2 | `warm_store.py` | Canonical summarized sections with provenance back to raw entries. |
+| Tier 3 | `cold_store.py` | Rebuildable full-text index over warm sections for long-term retrieval. |
 
-The hot store defaults to `/dev/shm/memory_manager` on Linux (and a temporary-directory
-fallback elsewhere). Warm and cold data default to
-`~/.local/share/memory_manager`, or `$MEMORY_MANAGER_HOME` when set, because those
-tiers are canonical and must survive a reboot. The cold store is intentionally
-rebuildable and dependency-free for now; it uses lexical vectors rather than binding
-the core package to Chroma/Qdrant. A vector database adapter can later implement the
-same public methods.
+All tiers plus per-session state (goal, rolling summary, decisions, open
+questions, current task) live in **one SQLite database**:
 
-## Design choices preserved from the drafts
+- default `~/.local/share/memory_manager/memory.sqlite3`
+- override with `db_path=...`, `$MEMORY_MANAGER_DB`, or `$MEMORY_MANAGER_HOME`
 
-- Pinned context that is always available to the main model.
-- Hot/warm/cold tiers inspired by OS memory hierarchy.
-- Structured entries with IDs, timestamps, tags, relevance hints, and source provenance.
-- Optional CPU-only Ollama distillation with heuristic summarization as a safe fallback.
-- Automatic offload decisions combining token pressure, semantic drift (when an
-  embedding callback is supplied), structural seams, and an unconditional hard limit.
-- Relational fields on canonical warm records for later graph-aware retrieval.
-- Explicit eviction scoring using recency, references, semantic/keyword overlap, and tags.
-- Ollama-style adapter that prepares a system prompt and memory tool definitions.
+SQLite gives atomic multi-step compaction, crash safety, and safe concurrent use
+from many threads *and processes* (WAL mode). Several managers, including ones in
+different processes, can share a database and even a session. Retrieval uses
+SQLite FTS5 with IDF-weighted query coverage, so stopwords and punctuation don't
+dominate. A vector-database adapter can later implement the same `ColdStoreManager`
+methods.
 
 ## Quick example
 
-`TieredMemoryManager` is the main class you start with. It lives in
-`memory_manager/orchestrator.py` and is re-exported from `memory_manager`, so
-application code can import it directly:
-
 ```python
-from memory_manager import TieredMemoryManager, OllamaIntegration
+from memory_manager import TieredMemoryManager
 
 manager = TieredMemoryManager(
     session_id="demo",
@@ -46,20 +36,57 @@ manager = TieredMemoryManager(
     pinned_summary="Build a tiered context-extension system.",
 )
 manager.add_user_message("We need hot, warm, and cold memory tiers.")
-manager.add_assistant_message("Decision: warm storage is canonical; cold storage is rebuildable.", tags=["decision", "high-priority"])
-
-section_id = manager.compact_hot_to_warm()
-chunk_ids = manager.index_warm_to_cold()
+manager.add_assistant_message(
+    "Decision: warm storage is canonical; cold storage is rebuildable.",
+    tags=["decision", "high-priority"],
+)
 context = manager.build_context_for_llm("What did we decide about warm storage?")
-
-ollama = OllamaIntegration(manager)
-system_prompt, tools = ollama.get_context_for_llm_call({"role": "user", "content": "Summarize the memory design."})
 ```
 
-To enable the secondary memory model, pass an `OllamaSummarizer`. It requests JSON
-mode and forces CPU inference (`num_gpu=0`), so the primary model retains its VRAM.
-If Ollama is unavailable or returns invalid data, compaction transparently uses the
-deterministic heuristic fallback.
+Re-creating a manager with the same `session_id` restores everything. Passing
+`project_name` / `pinned_summary` again updates them; omitting them keeps the
+stored values.
+
+## How compaction works
+
+`add_assistant_message()` evaluates a composite trigger after each exchange:
+token pressure, semantic drift (if you pass `embed_fn(text) -> list[float]`),
+structural seams ("tests passing", "moving on…"), and an unconditional hard
+token limit. When it fires:
+
+1. The **oldest** live entries are summarized into a warm section. The newest
+   `keep_recent` entries (default 6) stay verbatim. On the hard limit, compaction
+   repeats until the buffer fits, compacting even recent entries if it must.
+2. The summary is folded into the session's **rolling summary**. Your
+   `pinned_summary` (the goal) is never overwritten by compaction.
+3. Decisions and next steps are merged into session state.
+4. The new section is indexed into the cold tier (`auto_index=True`).
+
+The result of the last evaluation is in `manager.last_offload_result`. You can
+also call `compact_hot_to_warm()` yourself; pass `keep_recent=0` to compact
+everything.
+
+Entry tags that steer compaction (also settable by the model via the
+`tag_memory_entry` tool):
+
+| Tag | Effect |
+| --- | --- |
+| `pin` | Never compacted automatically; always shown in recent context. |
+| `archive` | Compacted at the next opportunity, even if recent. |
+| `discard` | Dropped at compaction without being summarized. |
+| `high-priority` | Summarized with more detail by the heuristic summarizer. |
+
+Raw entries are kept after compaction as provenance. Delete them with
+`manager.hot_buffer.purge_compacted(older_than_seconds=...)`. If the cold index is
+ever lost or you change chunking, `manager.rebuild_cold_index()` regenerates it
+from the canonical warm tier.
+
+### Summarizers
+
+Without configuration, a deterministic `HeuristicSummarizer` produces a
+role-labelled digest (`- user: …`, `- assistant: …`). To use a small local model
+as the memory unit, pass an `OllamaSummarizer`. It requests JSON mode and forces
+CPU inference (`num_gpu=0`) so the primary model keeps its VRAM:
 
 ```python
 from memory_manager import OllamaSummarizer, TieredMemoryManager, TriggerConfig
@@ -71,71 +98,44 @@ manager = TieredMemoryManager(
 )
 ```
 
-`add_assistant_message()` evaluates the composite trigger after a completed exchange
-and automatically compacts when it fires. The most recent result is available as
-`manager.last_offload_result`. Pass `embed_fn(text) -> list[float]` to the manager to
-activate semantic drift; without it, token pressure and structural events remain fully
-functional. Explicit `compact_hot_to_warm()` calls are still supported.
+Any summarizer's output, including malformed JSON from a small model, is
+validated by `normalize_summary()`. If a summarizer raises or returns nothing
+usable, compaction falls back to the heuristic summarizer. Failures in `embed_fn`
+disable drift detection for that turn rather than breaking the chat.
 
-## How to wire it into a local LLM app
-
-The manager does not run Ollama or LM Studio for you. Instead, your app follows
-the same loop for any chat backend:
+## Wiring it into a local LLM app
 
 1. Create one `TieredMemoryManager` per project/session.
-2. Save the incoming user message with `manager.add_user_message(...)`.
-3. Build the memory-aware system prompt with
-   `manager.build_context_for_llm(query=user_message)`.
-4. Send that system prompt plus the user message to your local model server.
-5. Save the assistant reply with `manager.add_assistant_message(...)`.
-6. Let the automatic composite trigger compact hot memory (or invoke compaction
-   explicitly), then periodically call `manager.index_warm_to_cold()` so canonical
-   warm sections become retrievable long-term memory.
+2. Save the incoming message: `entry_id = manager.add_user_message(text)`.
+3. Build the system prompt:
+   `manager.build_context_for_llm(query=text, exclude_entry_ids=[entry_id])`.
+   Excluding the current message avoids sending it twice.
+4. Send the system prompt plus the user message to your model server.
+5. Save the reply with `manager.add_assistant_message(reply)`. Compaction and
+   indexing happen automatically.
 
-### Ollama
-
-Start Ollama separately, then call its `/api/chat` endpoint with the memory
-context as the system message. A minimal runnable example is included:
+Runnable examples (start the model server separately):
 
 ```bash
 python examples/ollama_chat.py "What do we remember about storage?" --model qwen2.5:7b
-```
-
-That script:
-
-- creates a `TieredMemoryManager`;
-- uses `OllamaIntegration.get_context_for_llm_call(...)` to prepare the system
-  prompt and tool definitions;
-- posts to `http://localhost:11434/api/chat`;
-- stores the assistant reply back into memory.
-
-### LM Studio
-
-Start LM Studio, load a model, enable the local server, then call its
-OpenAI-compatible `/v1/chat/completions` endpoint. A minimal runnable example is
-included:
-
-```bash
 python examples/lmstudio_chat.py "What do we remember about storage?" --model local-model
+python examples/basic_flow.py   # no LLM server needed
 ```
 
-That script builds the memory context directly with
-`manager.build_context_for_llm(...)` and sends it as the system message to
-`http://localhost:1234/v1/chat/completions`.
-
-### Local smoke/demo script
-
-If you just want to see the memory tiers work without starting an LLM server,
-run:
-
-```bash
-python examples/basic_flow.py
-```
+`OllamaIntegration` also exposes `read_memory` / `tag_memory_entry` tool schemas
+and `execute_tool()`, which validates arguments and returns error dicts instead
+of raising.
 
 ## Development
-
-Run the smoke tests with:
 
 ```bash
 python -m pytest
 ```
+
+### Upgrading from 0.1
+
+0.2 replaces the JSON-file tiers (`base_paths=`, `/dev/shm` hot files) with the
+SQLite database. Constructor arguments after `pinned_summary` are now
+keyword-only. `EvictionManager` / `maybe_offload()` were removed: they were
+never wired in, and the tag rules above replace them. Old JSON data is not
+migrated automatically.
