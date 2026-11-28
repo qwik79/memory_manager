@@ -428,6 +428,22 @@ class TieredMemoryManager:
         Pass the ID of the message you are about to send in ``exclude_entry_ids``
         so it is not duplicated in both the system prompt and the user turn.
         """
+        pinned, volatile, _ = self.build_context_parts(query, max_tokens, exclude_entry_ids, recent_limit)
+        return "\n\n---\n\n".join(p for p in (pinned, volatile) if p)
+
+    def build_context_parts(
+        self,
+        query: str = "",
+        max_tokens: int | None = None,
+        exclude_entry_ids: Iterable[str] = (),
+        recent_limit: int = 20,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Like ``build_context_for_llm`` but returns ``(stable, volatile, info)``.
+
+        The stable part changes only when session state changes (compaction,
+        edits); the volatile part (recalled memories, recent turns) changes every
+        turn. ``info`` reports what went in, for metrics.
+        """
         excluded = set(exclude_entry_ids)
         live = [e for e in self.hot_buffer.get_entries(limit=None) if e["entry_id"] not in excluded]
         recent_ids = {e["entry_id"] for e in live[-recent_limit:]}
@@ -440,7 +456,11 @@ class TieredMemoryManager:
             for r in (self.refresh_context(query, k=6) if query else [])
             if r.content.strip() not in rolling  # already shown in the pinned summary
         ]
-        return self.active_context.assemble(recent, retrieved, max_tokens=max_tokens)
+        pinned, volatile, counts = self.active_context.assemble_parts(recent, retrieved, max_tokens=max_tokens)
+        # "semantic" = at least one recalled memory scored higher semantically than lexically,
+        # i.e. embeddings actually contributed something lexical search would have missed or ranked lower.
+        info = {**counts, "semantic": bool(query and counts["retrieved"] and self.last_retrieval.get("semantic_hits"))}
+        return pinned, volatile, info
 
     # -- internals -------------------------------------------------------
     def _apply_distillation(self, summary: dict[str, Any]) -> None:

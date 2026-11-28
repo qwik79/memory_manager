@@ -185,6 +185,111 @@ client's `Authorization` header is passed through to the upstream.
 Set `--context-tokens` to what your model actually runs with (for Ollama, the
 model's `num_ctx`). Budgets use a rough 4-characters-per-token estimate.
 
+## Semantic retrieval (embeddings)
+
+Lexical search finds exact words; embeddings also find paraphrases ("what did we
+choose for the db?" → "Decision: use Postgres"). They're optional:
+
+```python
+from memory_manager import OpenAIEmbedder, TieredMemoryManager
+
+manager = TieredMemoryManager(
+    "demo",
+    embedder=OpenAIEmbedder("http://127.0.0.1:11434/v1", model="nomic-embed-text",
+                            query_prefix="search_query: ", document_prefix="search_document: "),
+)
+```
+
+For the proxy: `--embed-url http://127.0.0.1:11434/v1 --embed-model nomic-embed-text`.
+Any OpenAI-compatible `/v1/embeddings` works (Ollama, llama-server started with
+`--embeddings` and an embedding model, LM Studio, vLLM).
+
+- Warm sections and cold chunks are embedded when indexed (in the proxy, that
+  happens in the background worker); one query embedding is computed per request.
+- Semantic similarity can only *raise* a memory's lexical score, so exact matches
+  never get worse. The baseline adapts to each model's similarity range.
+- If the embedding server is down, retrieval silently falls back to lexical
+  search, and `backfill_embeddings()` (run by the background worker) fills the
+  gaps later. This also re-embeds everything after you switch embedding models.
+- Search is brute force per session, using numpy if it's installed. That's fine up
+  to tens of thousands of chunks per session.
+
+## Metrics, verbose mode and `/memory` commands
+
+The proxy logs one row per request and the library one row per compaction (a few
+hundred bytes each; request rows are pruned after `request_log_retention_days`,
+default 30). Nothing is computed until something asks for it. Ways to look:
+
+| Where | What |
+| --- | --- |
+| `/memory stats` typed in any chat | Full report for the session, answered by the proxy. The model never sees it. |
+| `/memory verbose on` (or `--verbose footer`, or header `X-Memory-Verbose: 1`) | One summary line appended to every reply. |
+| `GET /memory/sessions/{id}/metrics` · `/report` | JSON / text report. |
+| `GET /memory/metrics` · `memory-manager-report --db …` | Aggregates grouped by **model @ context size**, for comparing models and configurations. |
+| `--metrics-log metrics.jsonl --metrics-interval 300` | Periodic snapshots of every active session, for offline analysis. |
+
+Example footer:
+
+```
+⟦memory_manager⟧ context 61% (4.9k/8.2k) · history 38.2k→sent as 4.9k (7.8×, 31 msgs displaced) · recalled 3 (semantic) · hot 6 · warm 12 · cold 30 · compaction 9.4:1 · reach 4.7× window · +12ms
+```
+
+The footer and `/memory` exchanges are stripped from incoming history, so they
+never reach the model or memory. Other commands: `/memory search <q>`,
+`/memory goal <text>`, `/memory help`.
+
+What the numbers mean:
+
+- **context fill**: prompt tokens / context window. Uses real counts when the
+  upstream reports `usage` or llama-server `timings`, otherwise the estimate.
+- **displaced**: share of the client's history that was trimmed and represented
+  by memory instead.
+- **compression**: client history tokens / (history sent + memory block). Below
+  1× means memory currently costs more than it saves (short chats); it rises once
+  trimming starts.
+- **reach**: everything the session has recorded, measured in context windows.
+- **compaction ratio**: raw text in / summary out. The heuristic summarizer
+  barely compresses; an LLM summarizer should reach 5–20:1.
+- **KV cache reuse**: share of the prompt the upstream served from its prompt
+  cache (llama-server reports this). This is what the cache-friendly layout below
+  protects.
+- **token estimate ×**: real tokens / estimated tokens. The proxy learns this per
+  model and corrects its budgets automatically.
+
+## Backend notes: llama.cpp, Ollama, LM Studio
+
+The proxy speaks plain OpenAI chat-completions, so anything that serves
+`/v1/chat/completions` works, including **llama-server** (from llama.cpp).
+Specifics:
+
+- **llama-cli is not supported.** It's an interactive terminal program with no
+  HTTP API. Use `llama-server` from the same build, or call the Python library
+  directly from your own code.
+- **Context size**: `--context-tokens auto` reads `n_ctx` from llama-server's
+  `/props` (or Ollama's `/api/ps`). With `llama-server --parallel N` each slot
+  gets `-c / N` tokens; give the proxy the per-slot figure.
+- **Prompt (KV) cache**: llama-server and Ollama reuse the cached prefix of the
+  previous prompt. Changing early tokens forces the whole prompt to be
+  reprocessed, which is slow on CPU. The default `--memory-placement split`
+  keeps the system message stable (it changes only when compaction updates the
+  summary) and puts per-turn recall in the last user turn. History trimming uses
+  hysteresis (`--trim-hysteresis 0.7`) so the cut point moves rarely. Watch
+  `KV cache reuse` in the metrics.
+- **Reasoning models**: `<think>…</think>` blocks are removed from recorded replies
+  and from resent history (`--no-strip-reasoning` keeps them). When llama-server
+  runs with `--reasoning-format` (or Ollama returns `thinking`), reasoning arrives
+  in separate fields and is ignored anyway.
+- **Chat templates**: memory is added to the first system message and the last
+  user message only, never as extra mid-conversation system messages, which some
+  templates (Gemma, strict Mistral) reject.
+- **Ollama's default context is small** and Ollama silently truncates prompts
+  that exceed it, which can cut off the memory block. Set `OLLAMA_CONTEXT_LENGTH`
+  or `num_ctx` in a Modelfile, then pass the same value to `--context-tokens` (or
+  use `auto`).
+- **Embeddings** need an embedding model. On llama.cpp that's a separate
+  `llama-server --embeddings -m <embedding-model>.gguf` instance; point
+  `--embed-url` at it.
+
 ## Development
 
 ```bash
@@ -194,9 +299,13 @@ python -m pytest
 
 Server tests are skipped when FastAPI/httpx aren't installed.
 
-### Upgrading from 0.1
+### Upgrading
 
-0.2 replaces the JSON-file tiers (`base_paths=`, `/dev/shm` hot files) with the
+0.3 upgrades existing databases in place (schema v2 only adds tables).
+
+#### From 0.1
+
+0.2 replaced the JSON-file tiers (`base_paths=`, `/dev/shm` hot files) with the
 SQLite database. Constructor arguments after `pinned_summary` are now
 keyword-only. `EvictionManager` / `maybe_offload()` were removed: they were
 never wired in, and the tag rules above replace them. Old JSON data is not

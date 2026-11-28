@@ -78,7 +78,7 @@ def test_semantics_never_lower_a_lexical_match(make_manager, embedder):
         manager.compact_hot_to_warm(keep_recent=0)
     a = plain.refresh_context("redis cache")[0].relevance
     b = semantic.refresh_context("redis cache")[0].relevance
-    assert b >= a
+    assert b >= a - 1e-6  # equal up to the recency nudge measured at slightly different times
 
 
 def test_embedding_outage_falls_back_to_lexical_and_backfills(make_manager, embedder):

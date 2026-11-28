@@ -20,11 +20,18 @@ class FakeUpstream:
         self.requests: list[dict] = []
         self.headers: list[dict] = []
         self.status = 200
+        self.usage = None  # e.g. {"prompt_tokens": 120, "completion_tokens": 9}
+        self.timings = None  # llama-server style {"prompt_n": .., "cache_n": ..}
+        self.props = None
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.headers.append(dict(request.headers))
         if request.url.path.endswith("/models"):
             return httpx.Response(200, json={"object": "list", "data": [{"id": "fake-model"}]})
+        if request.url.path.endswith("/props"):
+            return httpx.Response(200, json=self.props) if self.props else httpx.Response(404)
+        if request.url.path.endswith("/api/ps"):
+            return httpx.Response(404)
         body = json.loads(request.content)
         self.requests.append(body)
         if self.status != 200:
@@ -35,17 +42,26 @@ class FakeUpstream:
             for i, word in enumerate(words):
                 piece = word if i == 0 else " " + word
                 events.append({"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
-            events.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+            final = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            if self.timings:
+                final["timings"] = self.timings
+            events.append(final)
             sse = "".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n"
             return httpx.Response(200, content=sse.encode(), headers={"content-type": "text/event-stream"})
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-1",
-                "object": "chat.completion",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": self.reply}, "finish_reason": "stop"}],
-            },
-        )
+        payload = {
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": self.reply}, "finish_reason": "stop"}],
+        }
+        if self.usage:
+            payload["usage"] = self.usage
+        if self.timings:
+            payload["timings"] = self.timings
+        return httpx.Response(200, json=payload)
+
+    @property
+    def last_user(self) -> str:
+        return self.requests[-1]["messages"][-1]["content"]
 
     @property
     def last_system(self) -> str:

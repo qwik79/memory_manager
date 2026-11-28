@@ -19,10 +19,30 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--api-key", help="require clients to send this Bearer token")
     parser.add_argument("--db-path", help="SQLite memory database path")
     parser.add_argument("--default-session")
-    parser.add_argument("--context-tokens", type=int, help="model context window in tokens (default 8192)")
+    parser.add_argument(
+        "--context-tokens",
+        type=lambda v: 0 if v.strip().lower() == "auto" else int(v),
+        help="model context window in tokens (default 8192); 'auto' asks llama-server/Ollama. "
+        "For llama-server use the per-slot size: -c divided by --parallel",
+    )
     parser.add_argument("--reply-reserve-tokens", type=int)
     parser.add_argument("--memory-share", type=float, help="share of the prompt budget for memory (default 0.35)")
     parser.add_argument("--keep-recent", type=int)
+    parser.add_argument("--memory-placement", choices=["split", "system"],
+                        help="split (default): stable memory in system, per-turn recall in the last user turn")
+    parser.add_argument("--trim-hysteresis", type=float)
+    parser.add_argument("--no-strip-reasoning", dest="strip_reasoning", action="store_const", const=False)
+    parser.add_argument("--no-calibrate-tokens", dest="calibrate_tokens", action="store_const", const=False)
+    parser.add_argument("--embed-url", help="OpenAI-compatible base URL for /embeddings (enables semantic recall)")
+    parser.add_argument("--embed-model")
+    parser.add_argument("--embed-api-key")
+    parser.add_argument("--embed-query-prefix")
+    parser.add_argument("--embed-document-prefix")
+    parser.add_argument("--verbose", choices=["off", "footer"], help="append a memory summary line to replies")
+    parser.add_argument("--no-commands", dest="commands", action="store_const", const=False,
+                        help="disable /memory chat commands")
+    parser.add_argument("--metrics-log", help="append periodic JSONL metric snapshots to this file")
+    parser.add_argument("--metrics-interval", type=float, help="seconds between snapshots (default 300)")
     parser.add_argument("--summarizer", choices=["heuristic", "ollama"])
     parser.add_argument("--summarizer-model")
     parser.add_argument("--summarizer-url")

@@ -74,7 +74,23 @@ class ActiveContext:
         max_tokens: int | None = None,
         recent_share: float = 0.6,
     ) -> str:
-        """Pinned memory, then relevant memories, then recent conversation in order.
+        """Pinned memory, then relevant memories, then recent conversation in order."""
+        pinned, volatile, _ = self.assemble_parts(recent, retrieved, max_tokens, recent_share)
+        return "\n\n---\n\n".join(p for p in (pinned, volatile) if p)
+
+    def assemble_parts(
+        self,
+        recent: list[str],
+        retrieved: list[str],
+        max_tokens: int | None = None,
+        recent_share: float = 0.6,
+    ) -> tuple[str, str, dict[str, int]]:
+        """Return ``(pinned, volatile, counts)`` under one token budget.
+
+        ``pinned`` (goals, rolling summary, decisions) changes only when session
+        state changes; ``volatile`` (relevant memories and recent turns) changes
+        every turn. Keeping them apart lets callers place the stable part where
+        inference servers can reuse their prompt cache.
 
         ``recent`` is chronological; the newest entries win when the budget is
         tight, and a contiguous tail is kept so the conversation reads in order.
@@ -87,7 +103,6 @@ class ActiveContext:
         remaining = budget - estimate_tokens(pinned, overhead=200)
 
         def take_tail(limit: int, start: int) -> tuple[int, int]:
-            """Extend the kept tail of ``recent`` backwards from ``start``."""
             spent = 0
             index = start
             while index > 0:
@@ -108,9 +123,10 @@ class ActiveContext:
                 remaining -= cost
         first_recent, spent = take_tail(max(0, remaining), first_recent)
 
-        parts = [pinned]
+        parts = []
         if chosen:
             parts.append("## Relevant Memories\n" + "\n\n".join(chosen))
         if first_recent < len(recent):
             parts.append("## Recent Conversation\n" + "\n\n".join(recent[first_recent:]))
-        return "\n\n---\n\n".join(parts)
+        counts = {"retrieved": len(chosen), "recent": len(recent) - first_recent}
+        return pinned, "\n\n---\n\n".join(parts), counts

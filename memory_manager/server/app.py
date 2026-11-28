@@ -1,19 +1,21 @@
 """OpenAI-compatible memory proxy.
 
 Point any OpenAI-compatible chat client at this server instead of your model
-server (Ollama, LM Studio, llama.cpp, vLLM, ...). For ``/v1/chat/completions`` it:
+server (Ollama, llama-server, LM Studio, vLLM, ...). For ``/v1/chat/completions``:
 
-1. records new user/assistant messages from the request into the session's memory;
-2. keeps as much recent client history as fits the budget, drops the rest, and
-   injects a memory block (goal, rolling summary, relevant long-term memories,
-   and any live turns that were dropped) into the system message;
-3. forwards the request upstream, streaming or not;
-4. records the reply and schedules compaction in the background.
+1. new user/assistant messages are recorded into the session's memory;
+2. as much recent client history as fits the budget is kept and the rest is
+   dropped; memory (goal, rolling summary, relevant long-term memories, and any
+   live turns that were dropped) is injected;
+3. the request is forwarded upstream, streaming or not;
+4. the reply is recorded, a metrics row is logged, and compaction is scheduled.
 
-Other ``/v1/*`` routes (``/v1/models``, ``/v1/embeddings``, ...) pass through.
+``/memory ...`` chat messages are answered by the proxy itself. Other ``/v1/*``
+routes pass through.
 
 Session selection: ``X-Memory-Session`` header, else the request's ``user``
 field, else the configured default. ``X-Memory-Mode: off`` bypasses memory.
+``X-Memory-Verbose: 1|0`` overrides the verbose footer for one request.
 """
 
 from __future__ import annotations
@@ -22,26 +24,31 @@ import asyncio
 import json
 import logging
 import secrets
+import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
 try:
     import httpx
     from fastapi import Depends, FastAPI, HTTPException, Request
-    from fastapi.responses import JSONResponse, Response, StreamingResponse
+    from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
     from pydantic import BaseModel
 except ImportError as exc:  # pragma: no cover - exercised only without extras
     raise ImportError(
         "the memory server needs optional dependencies: pip install 'memory-manager[server]'"
     ) from exc
 
+from .. import metrics as metrics_mod
 from .config import ServerConfig
-from .service import CompactionWorker, MemoryService, PreparedChat
+from .history import is_command, message_text
+from .service import CompactionWorker, MemoryService, MetricsReporter, PreparedChat
 
 log = logging.getLogger(__name__)
 
 # Hop-by-hop / recomputed headers that must not be copied between connections.
 _SKIP_RESPONSE_HEADERS = {"content-length", "transfer-encoding", "connection", "content-encoding", "keep-alive"}
+DEFAULT_CONTEXT_TOKENS = 8192
 
 
 class SessionUpdate(BaseModel):
@@ -54,28 +61,64 @@ class SessionUpdate(BaseModel):
     resolve_open_questions: list[str] | None = None
 
 
+async def detect_context_tokens(client: "httpx.AsyncClient", upstream_url: str) -> int | None:
+    """Ask the upstream for its context window (llama-server /props, Ollama /api/ps)."""
+    root = upstream_url[:-3] if upstream_url.endswith("/v1") else upstream_url
+    try:
+        response = await client.get(f"{root}/props", timeout=5.0)
+        if response.is_success:
+            props = response.json()
+            settings = props.get("default_generation_settings") or {}
+            n_ctx = settings.get("n_ctx") or props.get("n_ctx")
+            if isinstance(n_ctx, int) and n_ctx > 0:
+                return n_ctx
+    except (httpx.HTTPError, ValueError, AttributeError):
+        pass
+    try:
+        response = await client.get(f"{root}/api/ps", timeout=5.0)
+        if response.is_success:
+            for model in response.json().get("models") or []:
+                n_ctx = model.get("context_length")
+                if isinstance(n_ctx, int) and n_ctx > 0:
+                    return n_ctx
+    except (httpx.HTTPError, ValueError, AttributeError):
+        pass
+    return None
+
+
 def create_app(config: ServerConfig | None = None) -> FastAPI:
     config = config or ServerConfig.from_env()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        service = MemoryService(config)
-        worker = CompactionWorker(service)
         client = httpx.AsyncClient(
             base_url=config.upstream_url,
             timeout=httpx.Timeout(config.upstream_timeout, connect=10.0),
             transport=config.upstream_transport,
         )
+        if not config.context_tokens:
+            detected = await detect_context_tokens(client, config.upstream_url)
+            config.context_tokens = detected or DEFAULT_CONTEXT_TOKENS
+            log.info("context window: %s tokens (%s)", config.context_tokens,
+                     "detected from upstream" if detected else "default; detection failed")
+            if config.context_tokens <= config.reply_reserve_tokens:
+                config.reply_reserve_tokens = config.context_tokens // 4
+        service = MemoryService(config)
+        worker = CompactionWorker(service)
+        reporter = MetricsReporter(service, config.metrics_log, config.metrics_interval)
         app.state.service, app.state.worker, app.state.client = service, worker, client
+        app.state.reporter = reporter
         worker.start()
+        reporter.start()
         try:
             yield
         finally:
             await worker.stop()
+            await reporter.stop()
             await client.aclose()
             service.close()
 
-    app = FastAPI(title="memory-manager proxy", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="memory-manager proxy", version="0.3.0", lifespan=lifespan)
     app.state.config = config
 
     # -- auth ------------------------------------------------------------
@@ -102,7 +145,6 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
         state = request.app.state
         return state.service, state.worker, state.client
 
-    # -- schedule compaction after a reply -------------------------------
     async def after_reply(service: MemoryService, worker: CompactionWorker, prepared: PreparedChat, text: str) -> None:
         entry_id = await asyncio.to_thread(service.record_reply, prepared, text)
         if entry_id is None:
@@ -128,29 +170,55 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
             return await _forward_json(client, "POST", "/chat/completions", body, upstream_headers(request))
 
         session_id = service.resolve_session(request.headers.get("x-memory-session") or body.get("user"))
-        prepared = await asyncio.to_thread(service.prepare, session_id, messages)
+        if config.commands and messages and is_command(messages[-1]):
+            text = await asyncio.to_thread(service.handle_command, session_id, message_text(messages[-1]))
+            return _synthesized_reply(body, text, {"X-Memory-Session": session_id, "X-Memory-Command": "1"})
+
+        prepared = await asyncio.to_thread(
+            service.prepare, session_id, messages, body.get("model"), request.headers.get("x-memory-verbose")
+        )
         outgoing = {**body, "messages": prepared.messages}
         memory_headers = {
             "X-Memory-Session": prepared.session_id,
             "X-Memory-Tokens": str(prepared.memory_tokens),
             "X-Memory-Dropped-Messages": str(prepared.dropped),
+            "X-Memory-Retrieved": str(prepared.row.get("retrieved", 0)),
         }
 
         if body.get("stream"):
-            return await _stream_chat(client, outgoing, upstream_headers(request), memory_headers, prepared, service, worker)
+            return await _stream_chat(client, outgoing, upstream_headers(request), memory_headers, prepared,
+                                      service, worker)
 
+        started = time.perf_counter()
         try:
             upstream = await client.post("/chat/completions", json=outgoing, headers=upstream_headers(request))
         except httpx.HTTPError as exc:
+            await asyncio.to_thread(service.log_request, prepared, 502, None, False)
             raise HTTPException(status_code=502, detail=f"upstream unavailable: {exc}") from exc
-        response = _relay(upstream, extra_headers=memory_headers)
+        upstream_ms = (time.perf_counter() - started) * 1000
+        payload: Any = None
         if upstream.is_success:
             try:
-                reply = upstream.json()["choices"][0]["message"].get("content") or ""
-            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-                reply = ""
-            await after_reply(service, worker, prepared, reply)
-        return response
+                payload = upstream.json()
+            except ValueError:
+                payload = None
+        usage = payload.get("usage") if isinstance(payload, dict) else None
+        timings = payload.get("timings") if isinstance(payload, dict) else None
+        await asyncio.to_thread(service.log_request, prepared, upstream.status_code, upstream_ms, False, usage, timings)
+        if not isinstance(payload, dict):
+            return _relay(upstream, extra_headers=memory_headers)
+
+        try:
+            message = payload["choices"][0]["message"]
+            reply = message.get("content") or ""
+        except (KeyError, IndexError, TypeError, AttributeError):
+            message, reply = None, ""
+        await after_reply(service, worker, prepared, reply if isinstance(reply, str) else "")
+        if prepared.footer and isinstance(message, dict) and isinstance(reply, str) and not message.get("tool_calls"):
+            message["content"] = reply + prepared.footer
+            headers = {k: v for k, v in upstream.headers.items() if k.lower() not in _SKIP_RESPONSE_HEADERS}
+            return JSONResponse(payload, status_code=upstream.status_code, headers={**headers, **memory_headers})
+        return _relay(upstream, extra_headers=memory_headers)
 
     async def _stream_chat(
         client: httpx.AsyncClient,
@@ -161,42 +229,69 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
         service: MemoryService,
         worker: CompactionWorker,
     ) -> Response:
+        started = time.perf_counter()
         try:
             upstream = await client.send(
                 client.build_request("POST", "/chat/completions", json=outgoing, headers=headers), stream=True
             )
         except httpx.HTTPError as exc:
+            await asyncio.to_thread(service.log_request, prepared, 502, None, True)
             raise HTTPException(status_code=502, detail=f"upstream unavailable: {exc}") from exc
         if not upstream.is_success:
             content = await upstream.aread()
             await upstream.aclose()
+            await asyncio.to_thread(service.log_request, prepared, upstream.status_code,
+                                    (time.perf_counter() - started) * 1000, True)
             return Response(content, status_code=upstream.status_code,
                             media_type=upstream.headers.get("content-type"), headers=memory_headers)
 
         async def relay() -> AsyncIterator[bytes]:
-            pieces: list[str] = []
-            finished = False
+            state: dict[str, Any] = {"pieces": [], "finished": False, "usage": None, "timings": None,
+                                     "footer_sent": not prepared.footer, "has_tool_calls": False}
             buffer = b""
+
+            def process(line: bytes) -> list[bytes]:
+                event, done = _parse_sse_event(line)
+                finish = False
+                if event is not None:
+                    state["usage"] = event.get("usage") or state["usage"]
+                    state["timings"] = event.get("timings") or state["timings"]
+                    choices = event.get("choices") or []
+                    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                    delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                    if isinstance(delta.get("content"), str):
+                        state["pieces"].append(delta["content"])
+                    if delta.get("tool_calls"):
+                        state["has_tool_calls"] = True
+                    finish = bool(choice.get("finish_reason"))
+                state["finished"] = state["finished"] or done or finish
+                out = []
+                if (finish or done) and not state["footer_sent"]:
+                    state["footer_sent"] = True
+                    if not state["has_tool_calls"]:
+                        out.append(_footer_event(event, prepared.footer))
+                out.append(line + b"\n")
+                return out
+
             try:
                 async for chunk in upstream.aiter_bytes():
-                    yield chunk
                     buffer += chunk
                     *lines, buffer = buffer.split(b"\n")
+                    out: list[bytes] = []
                     for line in lines:
-                        done, text = _parse_sse_line(line)
-                        finished = finished or done
-                        if text:
-                            pieces.append(text)
+                        out.extend(process(line))
+                    if out:
+                        yield b"".join(out)
                 if buffer:
-                    done, text = _parse_sse_line(buffer)
-                    finished = finished or done
-                    if text:
-                        pieces.append(text)
+                    yield b"".join(process(buffer))
             finally:
                 await upstream.aclose()
+                # Synchronous on purpose: this may run while the task is being cancelled.
+                service.log_request(prepared, upstream.status_code, (time.perf_counter() - started) * 1000,
+                                    True, state["usage"], state["timings"])
             # Only remember replies that completed (not ones cut off by a disconnect).
-            if finished:
-                await after_reply(service, worker, prepared, "".join(pieces))
+            if state["finished"]:
+                await after_reply(service, worker, prepared, "".join(state["pieces"]))
 
         return StreamingResponse(
             relay(),
@@ -205,10 +300,10 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
             headers={**memory_headers, "Cache-Control": "no-cache"},
         )
 
-    # -- admin -----------------------------------------------------------
+    # -- admin & metrics -------------------------------------------------
     @app.get("/health")
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "upstream": config.upstream_url}
+        return {"status": "ok", "upstream": config.upstream_url, "context_tokens": config.context_tokens}
 
     @app.get("/memory/sessions", dependencies=[Depends(require_api_key)])
     async def list_sessions(request: Request) -> list[dict[str, Any]]:
@@ -229,6 +324,31 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
         sid = service.resolve_session(session_id)
         return await asyncio.to_thread(lambda: service.update_session(sid, **update.model_dump()))
 
+    @app.get("/memory/sessions/{session_id}/metrics", dependencies=[Depends(require_api_key)])
+    async def session_metrics(session_id: str, request: Request) -> dict[str, Any]:
+        service, _, _ = services(request)
+        return await asyncio.to_thread(service.metrics, service.resolve_session(session_id))
+
+    @app.get("/memory/sessions/{session_id}/report", dependencies=[Depends(require_api_key)])
+    async def session_report(session_id: str, request: Request) -> PlainTextResponse:
+        service, _, _ = services(request)
+        data = await asyncio.to_thread(service.metrics, service.resolve_session(session_id))
+        return PlainTextResponse(metrics_mod.report(data))
+
+    @app.get("/memory/metrics", dependencies=[Depends(require_api_key)])
+    async def global_metrics(request: Request, days: float | None = None) -> dict[str, Any]:
+        service, _, _ = services(request)
+        since = time.time() - days * 86_400 if days else None
+
+        def collect() -> dict[str, Any]:
+            return {
+                "models": metrics_mod.model_metrics(service.db, since),
+                "compaction": metrics_mod.compaction_metrics(service.db),
+                "token_calibration": dict(service._calibration),
+            }
+
+        return await asyncio.to_thread(collect)
+
     @app.get("/memory/sessions/{session_id}/search", dependencies=[Depends(require_api_key)])
     async def search(session_id: str, q: str, request: Request, k: int = 8) -> list[dict[str, Any]]:
         service, _, _ = services(request)
@@ -242,8 +362,8 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
         service, _, _ = services(request)
         manager = service.manager(service.resolve_session(session_id))
         budget = int(config.prompt_budget * config.memory_share)
-        text = await asyncio.to_thread(manager.build_context_for_llm, q, budget)
-        return {"context": text}
+        stable, volatile, info = await asyncio.to_thread(manager.build_context_parts, q, budget)
+        return {"stable": stable, "volatile": volatile, "info": info}
 
     @app.post("/memory/sessions/{session_id}/compact", dependencies=[Depends(require_api_key)])
     async def compact(session_id: str, request: Request, force: bool = False) -> dict[str, Any]:
@@ -281,6 +401,37 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
     return app
 
 
+def _synthesized_reply(body: dict[str, Any], text: str, headers: dict[str, str]) -> Response:
+    """An OpenAI-shaped completion produced by the proxy itself (for /memory commands)."""
+    completion_id = f"chatcmpl-memory-{uuid.uuid4().hex[:12]}"
+    created = int(time.time())
+    model = body.get("model") or "memory-manager"
+    if not body.get("stream"):
+        return JSONResponse(
+            {
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            },
+            headers=headers,
+        )
+
+    def event(delta: dict[str, Any], finish: str | None) -> bytes:
+        chunk = {"id": completion_id, "object": "chat.completion.chunk", "created": created, "model": model,
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        return f"data: {json.dumps(chunk)}\n\n".encode()
+
+    async def stream() -> AsyncIterator[bytes]:
+        yield event({"role": "assistant", "content": text}, None)
+        yield event({}, "stop")
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers=headers)
+
+
 async def _forward_json(
     client: "httpx.AsyncClient", method: str, path: str, body: dict[str, Any], headers: dict[str, str]
 ) -> Response:
@@ -309,19 +460,29 @@ def _relay(upstream: "httpx.Response", extra_headers: dict[str, str] | None = No
     return Response(upstream.content, status_code=upstream.status_code, headers=headers)
 
 
-def _parse_sse_line(line: bytes) -> tuple[bool, str]:
-    """Return (stream finished?, content delta) for one SSE line."""
+def _parse_sse_event(line: bytes) -> tuple[dict[str, Any] | None, bool]:
+    """Return (parsed JSON event or None, stream finished?) for one SSE line."""
     line = line.strip()
     if not line.startswith(b"data:"):
-        return False, ""
+        return None, False
     data = line[5:].strip()
     if data == b"[DONE]":
-        return True, ""
+        return None, True
     try:
         event = json.loads(data)
-        choice = event["choices"][0]
-    except (ValueError, KeyError, IndexError, TypeError):
-        return False, ""
-    delta = choice.get("delta") or {}
-    content = delta.get("content") if isinstance(delta, dict) else None
-    return bool(choice.get("finish_reason")), content if isinstance(content, str) else ""
+    except ValueError:
+        return None, False
+    return (event, False) if isinstance(event, dict) else (None, False)
+
+
+def _footer_event(template: dict[str, Any] | None, footer: str) -> bytes:
+    """An SSE content chunk carrying the verbose footer, shaped like the upstream's chunks."""
+    template = template or {}
+    chunk = {
+        "id": template.get("id", "chatcmpl-memory"),
+        "object": "chat.completion.chunk",
+        "created": template.get("created", int(time.time())),
+        "model": template.get("model", ""),
+        "choices": [{"index": 0, "delta": {"content": footer}, "finish_reason": None}],
+    }
+    return f"data: {json.dumps(chunk)}\n\n".encode()
