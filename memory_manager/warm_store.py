@@ -7,7 +7,7 @@ from typing import Any
 
 from .db import MemoryDatabase
 from .models import RetrievalResult, WarmSection, new_id
-from .retrieval import blend, coverage, document_frequencies, match_expression, recency
+from .retrieval import blend, coverage, document_frequencies, hybrid, match_expression, recency, top_semantic
 from .storage import dumps, loads, query_terms, safe_id
 
 
@@ -104,36 +104,56 @@ class WarmStoreManager:
         query: str = "",
         k: int = 5,
         relevance_threshold: float = 0.2,
+        semantic: dict[str, float] | None = None,
+        semantic_weight: float = 0.6,
     ) -> list[RetrievalResult]:
-        """Retrieve sections by IDF-weighted term coverage (recent sections if no query)."""
+        """Retrieve sections by IDF-weighted term coverage, optionally blended with
+        ``semantic`` scores (section_id -> 0..1). With no query, return recent sections."""
         session_id = safe_id(session_id)
         if k <= 0:
             return []
         terms = query_terms(query)
-        if not terms:
+        if not terms and not semantic:
             if query.strip():
                 return []
             sections = self.list_sections(session_id)[-k:]
             return [self._result(s, 0.5 * recency(s["created_at"])) for s in reversed(sections)]
 
         conn = self.db.conn
-        rows = conn.execute(
-            """SELECT w.* FROM warm_fts f JOIN warm_sections w ON w.id = f.rowid
-               WHERE warm_fts MATCH ? AND f.session_id = ?
-               ORDER BY bm25(warm_fts) LIMIT 200""",
-            (match_expression(terms), session_id),
-        ).fetchall()
+        rows: dict[str, Any] = {}
+        if terms:
+            for row in conn.execute(
+                """SELECT w.* FROM warm_fts f JOIN warm_sections w ON w.id = f.rowid
+                   WHERE warm_fts MATCH ? AND f.session_id = ?
+                   ORDER BY bm25(warm_fts) LIMIT 200""",
+                (match_expression(terms), session_id),
+            ):
+                rows[row["section_id"]] = row
+        extra = [sid for sid in top_semantic(semantic, max(20, 4 * k)) if sid not in rows]
+        if extra:
+            placeholders = ",".join("?" for _ in extra)
+            for row in conn.execute(
+                f"SELECT * FROM warm_sections WHERE session_id = ? AND section_id IN ({placeholders})",
+                [session_id, *extra],
+            ):
+                rows[row["section_id"]] = row
         if not rows:
             return []
         total = conn.execute("SELECT COUNT(*) FROM warm_fts").fetchone()[0]
         freqs = document_frequencies(conn, "warm_vocab", terms)
         results = []
-        for row in rows:
+        for row in rows.values():
             section = _row_to_section(row)
             text = f"{section['section_name']} {section['content']}"
-            score = blend(coverage(terms, text, freqs, total), section["created_at"])
+            lexical = coverage(terms, text, freqs, total) if terms else 0.0
+            sem = semantic.get(section["section_id"]) if semantic else None
+            score = blend(hybrid(lexical, sem, semantic_weight), section["created_at"])
             if score >= relevance_threshold:
-                results.append(self._result(section, score))
+                result = self._result(section, score)
+                result.metadata["lexical"] = round(lexical, 4)
+                if sem is not None:
+                    result.metadata["semantic"] = round(sem, 4)
+                results.append(result)
         return sorted(results, key=lambda r: r.relevance, reverse=True)[:k]
 
     @staticmethod

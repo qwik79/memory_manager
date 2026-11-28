@@ -152,6 +152,7 @@ Preserve exact technical values, names, numbers and file paths."""
         self.num_ctx = num_ctx
         self.max_entry_chars = max_entry_chars
         self.max_input_chars = max_input_chars
+        self.last_fallback = False
 
     def build_prompt(self, entries: list[dict[str, Any]], context: dict[str, Any] | None = None) -> str:
         context = context or {}
@@ -177,6 +178,7 @@ Preserve exact technical values, names, numbers and file paths."""
         )
 
     def summarize_entries(self, entries: list[dict[str, Any]], context: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.last_fallback = False
         if not entries:
             return self.fallback.summarize_entries(entries, context)
         payload = {
@@ -202,4 +204,5 @@ Preserve exact technical values, names, numbers and file paths."""
                 raise ValueError("memory unit omitted summary")
             return result
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.last_fallback = True
             return self.fallback.summarize_entries(entries, context)

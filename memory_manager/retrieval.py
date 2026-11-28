@@ -57,3 +57,22 @@ def recency(created_at: float | None, half_life_seconds: float = 7 * 86_400) -> 
 def blend(lexical: float, created_at: float | None) -> float:
     """Final relevance: lexical coverage, nudged up to 15% by recency."""
     return min(1.0, lexical * (0.85 + 0.15 * recency(created_at)))
+
+
+def hybrid(lexical: float, semantic: float | None, weight: float = 0.6) -> float:
+    """Combine lexical and semantic relevance; semantics can only raise a score.
+
+    Exact keyword matches keep their lexical score, so adding embeddings never
+    hides something lexical search would have found; semantic similarity adds
+    recall for paraphrases ("decide" vs "Decision: ...").
+    """
+    if semantic is None or semantic <= lexical:
+        return lexical
+    return weight * semantic + (1.0 - weight) * lexical
+
+
+def top_semantic(semantic: dict[str, float] | None, limit: int) -> list[str]:
+    if not semantic:
+        return []
+    ranked = sorted(semantic.items(), key=lambda item: item[1], reverse=True)
+    return [owner_id for owner_id, score in ranked[:limit] if score > 0]

@@ -16,7 +16,7 @@ from typing import Iterator
 
 from .storage import default_db_path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2  # v2 (additive): embeddings, compaction_log, request_log, session_settings
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -95,6 +95,69 @@ CREATE VIRTUAL TABLE IF NOT EXISTS cold_fts USING fts5 (
     tokenize = 'unicode61 remove_diacritics 0'
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS cold_vocab USING fts5vocab (cold_fts, 'row');
+
+CREATE TABLE IF NOT EXISTS embeddings (
+    owner_kind  TEXT NOT NULL,
+    owner_id    TEXT NOT NULL,
+    session_id  TEXT NOT NULL,
+    model       TEXT NOT NULL,
+    dim         INTEGER NOT NULL,
+    vector      BLOB NOT NULL,
+    created_at  REAL NOT NULL,
+    UNIQUE (owner_kind, owner_id)
+);
+CREATE INDEX IF NOT EXISTS embeddings_by_session ON embeddings (session_id, owner_kind, model);
+
+CREATE TABLE IF NOT EXISTS compaction_log (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id      TEXT NOT NULL,
+    created_at      REAL NOT NULL,
+    section_id      TEXT,
+    entries         INTEGER NOT NULL,
+    discarded       INTEGER NOT NULL,
+    input_chars     INTEGER NOT NULL,
+    discarded_chars INTEGER NOT NULL,
+    summary_chars   INTEGER NOT NULL,
+    summarizer      TEXT NOT NULL,
+    fallback_used   INTEGER NOT NULL,
+    duration_ms     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS compaction_log_by_session ON compaction_log (session_id, id);
+
+CREATE TABLE IF NOT EXISTS request_log (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id            TEXT NOT NULL,
+    created_at            REAL NOT NULL,
+    model                 TEXT,
+    upstream              TEXT,
+    context_tokens        INTEGER NOT NULL,
+    client_messages       INTEGER NOT NULL,
+    client_tokens         INTEGER NOT NULL,
+    sent_history_tokens   INTEGER NOT NULL,
+    dropped_messages      INTEGER NOT NULL,
+    dropped_tokens        INTEGER NOT NULL,
+    memory_tokens         INTEGER NOT NULL,
+    retrieved             INTEGER NOT NULL,
+    semantic_used         INTEGER NOT NULL,
+    recorded_messages     INTEGER NOT NULL,
+    est_prompt_tokens     INTEGER NOT NULL,
+    actual_prompt_tokens  INTEGER,
+    completion_tokens     INTEGER,
+    cached_prompt_tokens  INTEGER,
+    prepare_ms            REAL NOT NULL,
+    upstream_ms           REAL,
+    streamed              INTEGER NOT NULL,
+    status                INTEGER
+);
+CREATE INDEX IF NOT EXISTS request_log_by_session ON request_log (session_id, id);
+CREATE INDEX IF NOT EXISTS request_log_by_model ON request_log (model, id);
+
+CREATE TABLE IF NOT EXISTS session_settings (
+    session_id  TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    PRIMARY KEY (session_id, key)
+);
 """
 
 

@@ -13,7 +13,7 @@ from typing import Any
 
 from .db import MemoryDatabase
 from .models import RetrievalResult, new_id
-from .retrieval import blend, coverage, document_frequencies, match_expression
+from .retrieval import blend, coverage, document_frequencies, hybrid, match_expression, top_semantic
 from .storage import dumps, loads, query_terms, safe_id
 
 
@@ -92,6 +92,11 @@ class ColdStoreManager:
                 )
             ]
             for row_id in ids:
+                conn.execute(
+                    """DELETE FROM embeddings WHERE owner_kind = 'cold'
+                       AND owner_id = (SELECT chunk_id FROM cold_chunks WHERE id = ?)""",
+                    (row_id,),
+                )
                 conn.execute("DELETE FROM cold_fts WHERE rowid = ?", (row_id,))
                 conn.execute("DELETE FROM cold_chunks WHERE id = ?", (row_id,))
         return len(ids)
@@ -100,6 +105,7 @@ class ColdStoreManager:
         """Drop every cold chunk for a session (the index is rebuildable)."""
         session_id = safe_id(session_id)
         with self.db.transaction() as conn:
+            conn.execute("DELETE FROM embeddings WHERE owner_kind = 'cold' AND session_id = ?", (session_id,))
             conn.execute(
                 "DELETE FROM cold_fts WHERE rowid IN (SELECT id FROM cold_chunks WHERE session_id = ?)",
                 (session_id,),
@@ -114,43 +120,63 @@ class ColdStoreManager:
         k: int = 10,
         tags_filter: list[str] | None = None,
         min_relevance: float = 0.2,
+        semantic: dict[str, float] | None = None,
+        semantic_weight: float = 0.6,
     ) -> list[RetrievalResult]:
-        """Retrieve chunks by IDF-weighted term coverage."""
+        """Retrieve chunks by IDF-weighted term coverage, optionally blended with
+        ``semantic`` scores (chunk_id -> 0..1)."""
         terms = query_terms(query)
-        if not terms or k <= 0:
+        if (not terms and not semantic) or k <= 0:
             return []
         session_id = safe_id(session_id)
         conn = self.db.conn
-        rows = conn.execute(
-            """SELECT c.* FROM cold_fts f JOIN cold_chunks c ON c.id = f.rowid
-               WHERE cold_fts MATCH ? AND f.session_id = ?
-               ORDER BY bm25(cold_fts) LIMIT 500""",
-            (match_expression(terms), session_id),
-        ).fetchall()
+        rows: dict[str, Any] = {}
+        if terms:
+            for row in conn.execute(
+                """SELECT c.* FROM cold_fts f JOIN cold_chunks c ON c.id = f.rowid
+                   WHERE cold_fts MATCH ? AND f.session_id = ?
+                   ORDER BY bm25(cold_fts) LIMIT 500""",
+                (match_expression(terms), session_id),
+            ):
+                rows[row["chunk_id"]] = row
+        extra = [cid for cid in top_semantic(semantic, max(20, 4 * k)) if cid not in rows]
+        if extra:
+            placeholders = ",".join("?" for _ in extra)
+            for row in conn.execute(
+                f"SELECT * FROM cold_chunks WHERE session_id = ? AND chunk_id IN ({placeholders})",
+                [session_id, *extra],
+            ):
+                rows[row["chunk_id"]] = row
         if not rows:
             return []
         total = conn.execute("SELECT COUNT(*) FROM cold_fts").fetchone()[0]
         freqs = document_frequencies(conn, "cold_vocab", terms)
         results: list[RetrievalResult] = []
-        for row in rows:
+        for row in rows.values():
             tags = loads(row["tags"], [])
             if tags_filter and tags_filter != ["all"] and not set(tags_filter) & set(tags):
                 continue
-            score = blend(coverage(terms, row["content"], freqs, total), row["created_at"])
+            lexical = coverage(terms, row["content"], freqs, total) if terms else 0.0
+            sem = semantic.get(row["chunk_id"]) if semantic else None
+            score = blend(hybrid(lexical, sem, semantic_weight), row["created_at"])
             if score < min_relevance:
                 continue
+            metadata = {
+                **loads(row["metadata"], {}),
+                "tags": tags,
+                "section_name": row["section_name"],
+                "source_section_id": row["source_section_id"],
+                "chunk_index": row["chunk_index"],
+                "lexical": round(lexical, 4),
+            }
+            if sem is not None:
+                metadata["semantic"] = round(sem, 4)
             results.append(
                 RetrievalResult(
                     source=f"cold://{row['session_id']}/{row['chunk_id']}",
                     identifier=row["chunk_id"],
                     content=row["content"],
-                    metadata={
-                        **loads(row["metadata"], {}),
-                        "tags": tags,
-                        "section_name": row["section_name"],
-                        "source_section_id": row["source_section_id"],
-                        "chunk_index": row["chunk_index"],
-                    },
+                    metadata=metadata,
                     relevance=score,
                 )
             )
