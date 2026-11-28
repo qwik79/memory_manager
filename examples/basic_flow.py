@@ -11,6 +11,7 @@ from memory_manager import TieredMemoryManager
 def main() -> None:
     manager = TieredMemoryManager(
         session_id="demo",
+        db_path=Path(__file__).resolve().parent / "demo_memory.sqlite3",
         project_name="Memory Manager Demo",
         pinned_summary="Show how hot, warm, and cold memory work together.",
     )
@@ -20,13 +21,14 @@ def main() -> None:
         tags=["decision", "high-priority"],
     )
 
-    warm_section_id = manager.compact_hot_to_warm()
-    cold_chunk_ids = manager.index_warm_to_cold()
+    # keep_recent=0 compacts everything so the demo shows warm/cold retrieval;
+    # in a real chat the default keeps the last few turns verbatim.
+    warm_section_id = manager.compact_hot_to_warm(keep_recent=0)
     context = manager.build_context_for_llm("What did we decide about storage?")
 
     print(f"session_id: {manager.session_id}")
     print(f"warm_section_id: {warm_section_id}")
-    print(f"cold_chunk_ids: {cold_chunk_ids}")
+    print(f"stats: {manager.stats()}")
     print("\n--- prompt context ---")
     print(context)
 

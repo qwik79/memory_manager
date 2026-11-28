@@ -44,6 +44,7 @@ class MemorySession:
     session_id: str
     project_name: str = ""
     pinned_summary: str = ""
+    rolling_summary: str = ""
     current_task: str | None = None
     active_decisions: list[dict[str, Any]] = field(default_factory=list)
     open_questions: list[str] = field(default_factory=list)
